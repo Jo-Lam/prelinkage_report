@@ -1,0 +1,696 @@
+
+---
+title: "NHS England Probabilistic Linkage Report"
+subtitle: "Synthetic PDS Records – Pre‑Linkage Quality Assessment"
+author: "Joseph Lam - NHS England - Data Linkage Hub"
+date: today
+format:
+  pdf:
+    toc: true
+    number-sections: true
+    geometry: margin=1in
+    fontsize: 11pt
+execute:
+  echo: false
+  warning: false
+jupyter: python3
+params:
+  config_path: "config.py"     # Path to Python file that defines CONFIG (optional)
+  data_path: null              # Optional override; if null, uses CONFIG["data_path"]
+  use_splink: true            # If true and Splink is installed, use unlinkables_chart()
+---
+
+```{python}
+# Global Pandas display settings for cleaner tables in PDF
+import pandas as pd
+pd.set_option("display.max_colwidth", None)
+pd.set_option("display.max_columns", 50)
+pd.set_option("display.width", 0)
+```
+
+```{=latex}
+\newpage
+```
+## Introduction
+
+This report documents a pre‑linkage quality assessment of the **synthetic PDS records** data set.  
+The purpose of the assessment is to explore the completeness and discriminatory power of the variables that are intended to be used for record linkage, and to understand the degree of ambiguity in the data when using current automated blocking rules & linkage methods.  
+
+The data used here are synthetic and consist of a single table (referred to as *Table A* in this report).  The file contains 100 000 records, each describing a single person at a point in time.  
+The unique person identifier in the data is `UNIQUE_ID`.  The variables of interest for linkage include names, date of birth, postal code, sex and NHS number.
+
+## How configuration is loaded - TO BE REMOVED
+
+The report first tries to import `CONFIG` from the file specified by `params.config_path` (default: `config.py`). If that file is missing, it falls back to the embedded CONFIG stub below (which you may safely ignore if you keep `config.py` in your repo). 
+You can also override the data path at render time via `-P data_path=...`.
+
+
+
+```{python}
+# --- Load CONFIG --------------------------------------------------------------
+from __future__ import annotations
+import os, sys, importlib.util
+from pathlib import Path
+
+try:
+    _params = params
+except NameError:
+    _params = {}
+
+PRM_CONFIG_PATH = Path(_params.get("config_path", "config.py")).resolve()
+PRM_DATA_PATH   = _params.get("data_path", None)
+
+def _load_config_from_python(py_path: Path):
+    spec = importlib.util.spec_from_file_location("cfgmod", str(py_path))
+    mod  = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)  # type: ignore
+    if not hasattr(mod, "CONFIG"):
+        raise ValueError(f"{py_path} does not define CONFIG")
+    return dict(mod.CONFIG)
+
+CONFIG = None
+if PRM_CONFIG_PATH.exists():
+    CONFIG = _load_config_from_python(PRM_CONFIG_PATH)
+
+```
+
+```{python}
+# --- Resolve config values (no hard-coding) ----------------------------------
+import pandas as pd
+import numpy as np
+
+def get_any(d, *names, default=None):
+    for n in names:
+        if n in d and d[n] is not None:
+            return d[n]
+    return default
+
+IDENTIFIERS = list(get_any(CONFIG, "identifier_cols", default=[]))
+ID_COL      = get_any(CONFIG, "id_col", default=None)
+TIME_COL    = get_any(CONFIG, "time_col", default=None)
+SUBGROUPS   = list(get_any(CONFIG, "subgroup_cols", default=[]))
+BLOCKING    = list(get_any(CONFIG, "blocking_rules", default=[]))
+DATA_PATH   = PRM_DATA_PATH or get_any(CONFIG, "data_path", default=None)
+
+if DATA_PATH is None:
+    raise ValueError("No data_path provided (neither _params.data_path nor CONFIG['data_path']).")
+
+# --- Load data using CONFIG['load_fn'] ---------------------------------------
+load_fn = str(get_any(CONFIG, "load_fn", default="auto")).lower()
+path = str(DATA_PATH).lower()
+
+if load_fn == "auto":
+    if path.endswith((".parquet", ".pq")):
+        df = pd.read_parquet(DATA_PATH)
+    elif path.endswith((".csv", ".gz", ".txt")):
+        df = pd.read_csv(DATA_PATH)
+    elif path.endswith((".xlsx", ".xls")):
+        df = pd.read_excel(DATA_PATH, sheet_name=0)
+    else:
+        raise ValueError(f"Unsupported file type: {DATA_PATH}")
+elif load_fn == "parquet":
+    df = pd.read_parquet(DATA_PATH)
+elif load_fn in {"csv", "txt"}:
+    df = pd.read_csv(DATA_PATH)
+elif load_fn in {"xlsx", "excel"}:
+    df = pd.read_excel(DATA_PATH, sheet_name=0)
+else:
+    raise ValueError(f"Unsupported load_fn: {load_fn}")
+
+N = len(df)
+
+```
+
+
+## Data Schema
+```{python}
+from IPython.display import Markdown, display
+display(Markdown(f"**Records:** {N:,}"))
+
+import pandas as pd
+
+def get_data_types(df: pd.DataFrame) -> pd.DataFrame:
+    friendly = {
+        "object": "string",
+        "int64": "integer",
+        "float64": "float",
+        "bool": "boolean",
+        "datetime64[ns]": "datetime",
+        "category": "category",
+    }
+    rows = []
+    for col, dt in df.dtypes.items():
+        dt_str = str(dt)
+        rows.append([col, friendly.get(dt_str, dt_str)])
+    out = pd.DataFrame(rows, columns=["Column", "Data Type"])
+
+    # mark identifiers
+    out["Identifier?"] = out["Column"].isin(IDENTIFIERS).map({True: "Yes", False: "No"})
+    return out   # ✅ make sure to return
+
+schema_df = get_data_types(df)
+ID_COL = CONFIG.get("id_col")
+order = [ID_COL] + [c for c in IDENTIFIERS if c != ID_COL and c in df.columns]
+rest  = [c for c in schema_df["Column"] if c not in order]
+order = order + sorted(rest)
+
+schema_df = schema_df.set_index("Column").reindex(order).reset_index()
+schema_df
+
+```
+
+## Completeness and cardinality (per identifier)
+
+```{python}
+def completeness_and_cardinality(df, cols):
+    rows = []
+    n = len(df)
+    for c in cols:
+        if c not in df.columns: 
+            continue
+        nonnull = int(df[c].notna().sum())
+        comp = 100.0 * nonnull / n if n else np.nan
+        card = int(df[c].nunique(dropna=True))
+        rows.append({"variable": c, "completeness_pct": round(comp,3), "cardinality": card})
+    out = pd.DataFrame(rows).sort_values(["completeness_pct","cardinality"], ascending=[True, False])
+    return out
+
+comp_card = completeness_and_cardinality(df, IDENTIFIERS)
+comp_card
+
+```
+
+## Dominance & entropy
+
+```{python}
+def dominance_table(df, identifier_cols, subgroup=None, max_unique=100_000_000):
+    def _stats(s: pd.Series):
+        s = s.dropna()
+        n = len(s)
+        if n == 0:
+            return None
+        vc = s.value_counts(normalize=True)
+        if vc.size > max_unique:
+            return None
+        p = vc.values
+        p_sorted = np.sort(p)[::-1]
+        H   = float(-(p * np.log(p + 1e-15)).sum())
+        Hmx = float(np.log(len(p))) if len(p) else np.nan
+        Hn  = float(H/Hmx) if Hmx>0 else np.nan
+        return {
+            "n_obs": n,
+            "n_unique": int(vc.size),
+            "top1_share": float(p_sorted[0]),
+            "HHI": float(np.sum(p**2)),
+            "ENC": float(1.0/np.sum(p**2)) if np.sum(p**2) > 0 else np.nan,
+            "entropy": H,
+            "entropy_norm": Hn,
+        }
+    rows = []
+    if subgroup and subgroup in df.columns:
+        for g, gdf in df.groupby(subgroup, dropna=False):
+            for c in identifier_cols:
+                if c not in gdf.columns: continue
+                st = _stats(gdf[c])
+                if st: st.update({"identifier": c, subgroup: g}); rows.append(st)
+    else:
+        for c in identifier_cols:
+            if c not in df.columns: continue
+            st = _stats(df[c])
+            if st: st.update({"identifier": c}); rows.append(st)
+    out = pd.DataFrame(rows)
+    if out.empty: 
+        out = pd.DataFrame(columns=["identifier","n_obs","n_unique","top1_share","HHI","ENC","entropy","entropy_norm"])
+    # flag (short labels to keep tables terse)
+    def label(row):
+        if row["n_unique"]/row["n_obs"] > 0.9: return "almost unique"
+        if row["top1_share"] >= 0.8 or row["entropy_norm"] < 0.5 or row["HHI"] >= 0.25: return "very dominant"
+        if row["top1_share"] >= 0.5 or row["entropy_norm"] < 0.7: return "moderately dominant"
+        return "useful"
+    if not out.empty:
+        out["dom_flag"] = out.apply(label, axis=1)
+    return out
+
+dom_overall = dominance_table(df, IDENTIFIERS)  
+
+# Select and order the most useful columns (identifier first)
+cols = [
+    "identifier", "n_obs", "entropy_norm", "top1_share", "dom_flag",
+]
+dom_display = dom_overall.reindex(columns=[c for c in cols if c in dom_overall.columns])
+dom_display
+```
+
+### Sub-group analysis (dominance/entropy by subgroup)
+
+```{python}
+
+from IPython.display import Markdown, display
+
+if SUBGROUPS:
+    sg = SUBGROUPS[0]
+    if sg in df.columns:
+        ids_no_sg = [c for c in IDENTIFIERS if c != sg]
+
+        dom_sg = dominance_table(df, ids_no_sg, subgroup=sg)
+
+        # keep only relevant columns
+        keep = ["identifier", sg, "n_obs", "entropy_norm", "top1_share", "dom_flag"]
+        dom_sg = dom_sg[[c for c in keep if c in dom_sg.columns]].copy()
+
+        # filter to problematic rows
+        flagged = dom_sg[dom_sg["entropy_norm"] < 0.5]
+
+        display(Markdown(f"**Dominance/entropy by {sg} (compact)**"))
+        if flagged.empty:
+            display(Markdown("_No detected dominance by subgroup (all entropy_norm ≥ 0.5)._"))
+        else:
+            display(flagged.round({"entropy_norm":3, "top1_share":3}))
+```
+
+## Dataset‑level ambiguity (perplexity & EUR)
+
+We measure ambiguity by grouping on all identifiers:
+
+```{python}
+# Build equivalence classes on ALL identifiers from CONFIG
+combo_cols = [c for c in IDENTIFIERS if c in df.columns]
+from IPython.display import Markdown, display
+display(Markdown("**Identifiers used:** " + ", ".join(combo_cols)))
+
+sub = df[combo_cols].fillna("")
+df["combo_key"] = list(map(tuple, sub.values))
+vc = df["combo_key"].value_counts()
+df["combo_count"] = df["combo_key"].map(vc)
+
+N   = len(df)
+share = (vc / N).rename("combo_share")
+per_record = pd.DataFrame({
+    "combo_key": df["combo_key"],
+    "combo_count": df["combo_count"],
+    "combo_share": share.loc[df["combo_key"]].values
+})
+import numpy as np
+per_record["rarity"] = -np.log(per_record["combo_share"].clip(lower=1e-15))
+
+H     = float(per_record["rarity"].mean())
+HHI   = float(per_record["combo_share"].mean())
+EUR   = float(np.exp(H))
+EUR2  = float(1.0 / HHI) if HHI>0 else np.nan
+
+pd.DataFrame([{
+    "N": N, "combo_k": len(combo_cols),
+    "H": round(H,4), "EUR": round(EUR,2), "EUR_q2": round(EUR2,2)
+}])
+```
+## Bucket Table - Visualise multivariable cardinality
+
+```{python}
+def combo_count_bucket_table(per_record_df: pd.DataFrame,
+                             buckets=None,
+                             sort_by_buckets=True) -> pd.DataFrame:
+    import numpy as np
+    import pandas as pd
+
+    if buckets is None:
+        buckets = [
+            (1, 1, "1"),
+            (2, 2, "2"),
+            (3, 5, "3–5"),
+            (6, 10, "6–10"),
+            (11, 20, "11–20"),
+            (21, 50, "21–50"),
+            (51, 100, "51–100"),
+            (101, np.inf, "100+"),
+        ]
+
+    # One row per equivalence class
+    classes = (
+        per_record_df.groupby("combo_key", dropna=False)["combo_count"]
+        .first()
+        .reset_index()
+        .rename(columns={"combo_count": "class_size"})
+    )
+
+    def _label(size):
+        for lo, hi, lab in buckets:
+            if lo <= size <= hi:
+                return lab
+        return "other"
+
+    classes["bucket"] = classes["class_size"].map(_label)
+
+    # Summarise by bucket
+    class_summ = (
+        classes.groupby("bucket", dropna=False)
+        .agg(
+            n_classes=("combo_key", "nunique"),
+            n_records=("class_size", "sum"),
+        )
+        .reset_index()
+    )
+
+    N = len(per_record_df)
+    K = classes["combo_key"].nunique()
+
+    class_summ["pct_records"] = class_summ["n_records"] / float(N)
+    class_summ["pct_classes"] = class_summ["n_classes"] / float(K)
+
+    if sort_by_buckets:
+        order = [lab for (_, _, lab) in buckets]
+        class_summ["bucket"] = pd.Categorical(class_summ["bucket"], order, ordered=True)
+        class_summ = class_summ.sort_values("bucket")
+
+    class_summ["cum_pct_records"] = class_summ["pct_records"].cumsum()
+    class_summ["cum_pct_classes"] = class_summ["pct_classes"].cumsum()
+
+    # Format percentages nicely
+    display_tbl = class_summ.copy()
+    for c in ["pct_records", "pct_classes", "cum_pct_records", "cum_pct_classes"]:
+        display_tbl[c] = (display_tbl[c] * 100).round(2)
+
+    return display_tbl[[
+        "bucket", "n_classes", "pct_classes",
+        "n_records", "pct_records",
+        "cum_pct_records", "cum_pct_classes"
+    ]]
+
+bucket_tbl = combo_count_bucket_table(per_record)
+bucket_tbl
+```
+What the bucket table means: 
+n_classes is the number of distinct identifier combinations (equivalence classes) whose size falls in that bucket; 
+n_records is the total records contained in those classes. 
+Cumulative columns show the running totals across buckets.
+
+
+## Unlinkables - Splink chart + % unlinkable
+
+```{python}
+# Unlinkables — train, Altair PNG export, % unlinkable with custom "all-null identifiers" rule
+
+from IPython.display import Image, Markdown, display
+import numpy as np
+import pandas as pd
+import re
+
+USE_SPLINK = bool(_params.get("use_splink", True))
+unlink_png = "unlinkables_chart.png"
+pct_unlinkables = np.nan
+
+# --- Helpers -----------------------------------------------------------------
+
+# Optional config; or add to CONFIG["unlinkable_null_rule"]
+NULL_RULE = CONFIG.get("unlinkable_null_rule", {
+    "mode": "all",                # "all" | "at_least_k" | "any_set"
+    # "k": 2,                     # for "at_least_k"
+    # "sets": [["GIVEN_NAME","FAMILY_NAME"], ["DOB","POST_CODE"]]  # for "any_set"
+})
+
+def _series_is_nulllike(s: pd.Series) -> pd.Series:
+    s2 = s.copy()
+    if s2.dtype == object:
+        s2 = s2.replace("", np.nan)
+    return s2.isna()
+
+def null_combo_mask(df: pd.DataFrame, id_cols, rule: dict):
+    """Return (mask, description) for the configured null-combination rule."""
+    cols = [c for c in id_cols if c in df.columns]
+    if not cols:
+        return pd.Series(False, index=df.index), "no id cols found"
+
+    null_mat = pd.concat([_series_is_nulllike(df[c]).rename(c) for c in cols], axis=1)
+
+    mode = (rule or {}).get("mode", "all").lower()
+    if mode == "all":
+        mask = null_mat.all(axis=1)
+        desc = f"all identifiers null/empty across {len(cols)} columns"
+    elif mode == "at_least_k":
+        k = int(rule.get("k", 2))
+        mask = (null_mat.sum(axis=1) >= k)
+        desc = f"at least {k} identifier(s) null/empty (of {len(cols)})"
+    elif mode == "any_set":
+        sets = rule.get("sets", [])
+        masks = []
+        for group in sets:
+            g = [c for c in group if c in null_mat.columns]
+            if g:
+                masks.append(null_mat[g].all(axis=1))
+        mask = pd.Series(False, index=df.index) if not masks else pd.concat(masks, axis=1).any(axis=1)
+        desc = "any set fully null/empty: " + "; ".join([str(s) for s in sets]) if sets else "no sets provided"
+    else:
+        # default to "all"
+        mask = null_mat.all(axis=1)
+        desc = f"(defaulted) all identifiers null/empty across {len(cols)} columns"
+
+    return mask, desc
+
+def parse_fields_from_rule(rule: str):
+    # Extract l.FIELD = r.FIELD pairs
+    return re.findall(r"l\.([A-Za-z0-9_]+)\s*=\s*r\.[A-Za-z0-9_]+", rule)
+
+
+def compute_pct_unlinkables_union(df, blocking_rules, identifier_cols, null_rule):
+    import re
+    def parse_fields_from_rule(rule: str):
+        return re.findall(r"l\.([A-Za-z0-9_]+)\s*=\s*r\.[A-Za-z0-9_]+", rule)
+
+    seen_partner = pd.Series(False, index=df.index)
+    for rule in blocking_rules:
+        fields = [f for f in parse_fields_from_rule(rule) if f in df.columns]
+        if not fields:
+            continue
+        blk = df[fields].astype(str).fillna("").agg("|".join, axis=1)
+        counts = blk.map(blk.value_counts())
+        seen_partner |= (counts > 1)
+
+    null_mask, null_desc = null_combo_mask(df, identifier_cols, null_rule)
+
+    unlink_mask = (~seen_partner) | null_mask
+    pct = float(unlink_mask.mean() * 100.0)
+    return pct, unlink_mask, null_mask, null_desc
+
+# Precompute the union measure and keep masks for diagnostics
+pct_unlinkables_union, unlink_mask_union, null_mask_cfg, null_desc = compute_pct_unlinkables_union(
+    df, BLOCKING, IDENTIFIERS, NULL_RULE
+)
+
+# --- Splink path (train + Altair chart) --------------------------------------
+USE_SPLINK = bool(_params.get("use_splink", True))
+unlink_png = "unlinkables_chart.png"
+pct_unlinkables = np.nan
+
+chart = None
+if USE_SPLINK:
+    try:
+        from splink.duckdb.duckdb_linker import DuckDBLinker
+        try:
+            from utils import build_splink39_settings_clean
+        except Exception:
+            build_splink39_settings_clean = None
+
+        if build_splink39_settings_clean is not None:
+            settings_clean = build_splink39_settings_clean(CONFIG, df)
+        else:
+            comps_dict = CONFIG.get("comparisons", {})
+            comps_list = list(comps_dict.values()) if isinstance(comps_dict, dict) else (comps_dict or [])
+            settings_clean = {
+                "link_type": "dedupe_only",
+                "blocking_rules_to_generate_predictions": BLOCKING,
+                "comparisons": comps_list if comps_list else [
+                    {"output_column_name": c,
+                     "comparison_levels": [{"sql_condition": f"{c}_l = {c}_r", "label_for_charts":"exact"}]}
+                    for c in IDENTIFIERS if c in df.columns
+                ],
+            }
+
+        linker = DuckDBLinker(df, settings_clean, connection=":memory:")
+        linker.estimate_parameters_using_expectation_maximisation(iterations=5)
+
+        chart = linker.evaluation.unlinkables_chart()  # Altair chart
+        chart.save("unlink_test.png", format="png", scale_factor=2)
+
+        # Try get % from chart data (first row)
+        try:
+            d = chart.to_dict()
+            datasets = d.get("datasets", {})
+            if datasets:
+                _, data = next(iter(datasets.items()))
+                df_unlink = pd.DataFrame(data)
+                if "percentage_unlinkables" in df_unlink.columns:
+                    pct_unlinkables = float(df_unlink["percentage_unlinkables"].iloc[0])
+        except Exception:
+            pass
+
+        # Export to PNG for PDF (needs: pip install altair_saver vl-convert-python)
+        try:
+            chart.save(unlink_png, format="png", scale_factor=2)
+            display(Image(unlink_png))
+        except Exception:
+            chart  # will render in HTML builds
+
+    except Exception:
+        pass
+
+# If Splink % missing, use the union (includes your configurable null-combo rule)
+if not np.isfinite(pct_unlinkables):
+    pct_unlinkables = pct_unlinkables_union
+
+# Headline %
+pd.DataFrame([{"pct_unlinkable_records": round(float(pct_unlinkables), 3)}])
+
+# One-liner
+def _safe(x, nd=2, default="n/a"):
+    try:
+        v = float(x)
+        if np.isnan(v):
+            return default
+        return str(round(v, nd))
+    except Exception:
+        return default
+
+display(Markdown(
+    f"Estimated **{_safe(pct_unlinkables,2)}%** of records are unlinkable "
+    f"(trained model estimate where available; otherwise union of blocking rules + {null_desc})."
+))
+
+# Fall back to union result if we couldn't parse a % from the Splink chart
+if not np.isfinite(pct_unlinkables):
+    pct_unlinkables = pct_unlinkables_union
+
+# Present a small, PDF-friendly table with the headline % (always shown)
+pd.DataFrame([{"pct_unlinkable_records": round(float(pct_unlinkables), 3)}])
+
+# Optional one-liner prose (outside-table)
+def _safe(x, nd=2, default="n/a"):
+    try:
+        v = float(x)
+        if np.isnan(v):
+            return default
+        return str(round(v, nd))
+    except Exception:
+        return default
+
+display(Markdown(
+    f"Estimated **{_safe(pct_unlinkables,2)}%** of records are unlinkable "
+    f"(trained model estimate where available; otherwise union of blocking rules "
+    f"+ all-identifiers-null rule)."
+))
+
+from IPython.display import Markdown, display
+
+# 1) % matching the configured null-combo rule
+pct_null_combo = round(float(null_mask_cfg.mean() * 100.0), 3)
+display(Markdown(f"**Configured null-combo rule:** {null_desc}.  Matches: **{pct_null_combo}%** of records."))
+
+# 2) Missingness per identifier
+miss_rows = []
+for c in IDENTIFIERS:
+    if c in df.columns:
+        miss = float((_series_is_nulllike(df[c])).mean() * 100.0)
+        miss_rows.append({"identifier": c, "pct_missing": round(miss, 2)})
+miss_tbl = pd.DataFrame(miss_rows).sort_values("pct_missing", ascending=False)
+display(Markdown("**Missingness by identifier (% of records null/empty):**"))
+display(miss_tbl)
+
+# 3) Singleton rate per blocking rule (how many blocks of size 1)
+import re
+def parse_fields_from_rule(rule: str):
+    return re.findall(r"l\.([A-Za-z0-9_]+)\s*=\s*r\.[A-Za-z0-9_]+", rule)
+
+rule_rows = []
+for i, rule in enumerate(BLOCKING, start=1):
+    fields = [f for f in parse_fields_from_rule(rule) if f in df.columns]
+    if not fields:
+        rule_rows.append({"rule": i, "fields": "", "singleton_pct": np.nan})
+        continue
+    blk = df[fields].astype(str).fillna("").agg("|".join, axis=1)
+    vc = blk.value_counts()
+    singleton_pct = float((vc == 1).sum() / len(df) * 100.0)
+    rule_rows.append({"rule": i, "fields": ", ".join(fields), "singleton_pct": round(singleton_pct, 2)})
+rule_tbl = pd.DataFrame(rule_rows)
+display(Markdown("**Singleton rate per blocking rule (% of blocks with exactly 1 record):**"))
+display(rule_tbl)
+
+# 4) How many identifiers are null per record (distribution)
+null_count = pd.concat([_series_is_nulllike(df[c]).rename(c) for c in IDENTIFIERS if c in df.columns], axis=1).sum(axis=1)
+hist = null_count.value_counts().sort_index()
+dist_tbl = pd.DataFrame({"n_identifiers_null": hist.index, "n_records": hist.values})
+dist_tbl["pct_records"] = (dist_tbl["n_records"] / len(df) * 100).round(2)
+display(Markdown("**Distribution of number of null identifiers per record:**"))
+display(dist_tbl.head(10))
+
+```
+
+
+## Summary
+
+```{python}
+import numpy as np
+import pandas as pd
+from IPython.display import Markdown, display
+
+def _safe_round(x, nd=2, default=np.nan):
+    try:
+        return round(float(x), nd)
+    except Exception:
+        return default
+
+# --- Completeness headline
+avg_comp = _safe_round(comp_card["completeness_pct"].mean(), 1) if "comp_card" in globals() else np.nan
+min_comp = _safe_round(comp_card["completeness_pct"].min(), 1) if "comp_card" in globals() else np.nan
+if avg_comp >= 98:
+    comp_phrase = "highly complete"
+elif avg_comp >= 95:
+    comp_phrase = "very complete"
+elif avg_comp >= 90:
+    comp_phrase = "mostly complete"
+else:
+    comp_phrase = "partially complete"
+
+# --- Dominance headline
+dominated_vars = []
+if "dom_overall" in globals() and not dom_overall.empty:
+    mask = (dom_overall["top1_share"] >= 0.8) | (dom_overall["entropy_norm"] < 0.5) | (dom_overall["HHI"] >= 0.25)
+    dominated_vars = dom_overall.loc[mask, "identifier"].astype(str).unique().tolist()
+
+if dominated_vars:
+    dom_phrase = f"{', '.join(dominated_vars[:3])}" + (" and others show dominance" if len(dominated_vars)>3 else " show dominance")
+else:
+    dom_phrase = "the linkage variables exhibit high entropy and low dominance"
+
+# --- Ambiguity headline
+eur_val = _safe_round(EUR,1) if "EUR" in globals() else np.nan
+uniq_share_pct = _safe_round((per_record["combo_count"]==1).mean()*100,2) if "per_record" in globals() else np.nan
+if uniq_share_pct >= 99:
+    amb_phrase = "extremely low ambiguity"
+elif uniq_share_pct >= 95:
+    amb_phrase = "very low ambiguity"
+elif uniq_share_pct >= 90:
+    amb_phrase = "low ambiguity"
+else:
+    amb_phrase = "moderate ambiguity"
+
+# --- Unlinkables headline
+pct_unlinkables_val = _safe_round(pct_unlinkables,2) if "pct_unlinkables" in globals() else np.nan
+if pct_unlinkables_val <= 1:
+    unlink_phrase = "only a tiny fraction of records are unlinkable"
+elif pct_unlinkables_val <= 5:
+    unlink_phrase = "a small fraction of records are unlinkable"
+elif pct_unlinkables_val <= 10:
+    unlink_phrase = "a minority of records are unlinkable"
+else:
+    unlink_phrase = "a notable fraction of records are unlinkable"
+
+# --- Compose summary paragraph
+summary = (
+    f"This pre-linkage quality assessment indicates the dataset is **{comp_phrase}** "
+    f"(mean completeness ≈ {avg_comp}%, min ≈ {min_comp}%) and discriminating for record linkage.  "
+    f"In dominance analysis, {dom_phrase}.  "
+    f"Combining identifiers yields {uniq_share_pct}% singleton classes (perplexity ≈ {eur_val}), implying {amb_phrase}.  "
+    f"Using the Unlinkable chart, {pct_unlinkables_val}% of records are unlinkable to itself — {unlink_phrase}.  "
+    f"Overall, the data are well-suited for both deterministic and probabilistic linkage."
+)
+
+display(Markdown(summary))
+```

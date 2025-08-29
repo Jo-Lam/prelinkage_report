@@ -1,0 +1,18 @@
+# Core data wrangling
+pandas>=2.2
+numpy>=1.26
+openpyxl>=3.1
+pyarrow>=15.0
+
+# Splink (probabilistic linkage, DuckDB backend)
+splink[duckdb]>=3.9
+
+# Charting + export
+altair>=5.3
+altair_saver>=0.5
+vl-convert-python>=1.4
+
+# Needed by Quarto for Python execution
+nbformat>=5.9
+nbclient>=0.10
+pyyaml>=6.0
